@@ -15,9 +15,14 @@
 //   return is above +20 bps the asset is "in"; when it falls below -20 bps the
 //   asset is "out". The wide band between the two thresholds is hysteresis:
 //   it keeps the bot from flipping on noise.
-// * Exits go out in two tranches (half, then the rest) and entries come back in
-//   three tranches (a third each), one tranche per bar, so a regime flip moves
-//   the full weight without ever betting it on a single open.
+// * A fast crash exit: if an asset falls 150 bps or more over 15 bars while
+//   fully invested, the whole position is sold at once instead of waiting up
+//   to 6 hours for the slow 360-bar filter to turn. 150 bps in 15 minutes is
+//   far outside normal 1-minute noise (the sharpest 15-minute drop of the
+//   calmest asset on the dev window is 54 bps), so it only fires on a real
+//   crash. After a crash exit the asset stays out for a 60-bar cooldown, so
+//   it is not bought straight back into the falling market; re-entry then
+//   goes through the normal slow-regime path.
 // * While fully invested, every 10th batch it micro-rebalances each asset back
 //   toward its target weight whenever the gap is at least 1 USDC. The orders
 //   are tiny, so they cost almost nothing, and they keep the book at target
@@ -56,11 +61,18 @@ const REBAL_MIN = 1_000_000n;
 // Orders are allowed to fill up to this far from the latest close.
 const MAX_SLIP_BPS = 300;
 
+// Crash-exit window (bars) and its trigger, in basis points of the
+// close-to-close return over that window; cooldown (bars) after a crash
+// exit before the asset may re-enter through the slow regime.
+const CRASH_LOOKBACK = 15;
+const CRASH_EXIT_BPS = -150n;
+const CRASH_COOLDOWN = 60;
+
 // Entry is built in this many tranches, exits in this many.
 const ENTRY_TRANCHES = 3n;
 const EXIT_TRANCHES = 2;
 
-type Mode = "in" | "exiting" | "out" | "entering";
+type Mode = "in" | "exiting" | "out" | "entering" | "crash-out";
 
 class RegimeBot {
   // Closes seen per symbol, oldest first, as bigints.
@@ -86,6 +98,13 @@ class RegimeBot {
   };
   // Whether the opening buy has been placed.
   private entered = false;
+  // First batch seq at which a crash-exited asset may re-enter.
+  private crashCooldownUntil: Record<Symbol, number> = {
+    NVDAX: 0,
+    QQQX: 0,
+    SPYX: 0,
+    TSLAX: 0,
+  };
 
   /** +1 when the 360-bar return is above the entry line, -1 when it is below
    *  the exit line, 0 inside the hysteresis band (or too early). */
@@ -98,6 +117,17 @@ class RegimeBot {
     if (now * 10000n > then * (10000n + ENTER_BPS)) return 1;
     if (now * 10000n < then * (10000n + EXIT_BPS)) return -1;
     return 0;
+  }
+
+  /** True when the asset has crashed over the short window: its close is at
+   *  least 150 bps below the close 15 bars ago. Integer comparison, like
+   *  regime(), so no floats are involved. */
+  private crash(symbol: Symbol): boolean {
+    const closes = this.closes[symbol];
+    if (closes.length <= CRASH_LOOKBACK) return false;
+    const now = closes[closes.length - 1]!;
+    const then = closes[closes.length - 1 - CRASH_LOOKBACK]!;
+    return now * 10000n < then * (10000n + CRASH_EXIT_BPS);
   }
 
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
@@ -139,7 +169,18 @@ class RegimeBot {
       const mode = this.mode[symbol];
 
       if (mode === "in") {
-        if (signal < 0 && qty > 0n) {
+        if (this.crash(symbol) && qty > 0n) {
+          // Fast crash exit: sell the whole position at once and stay out
+          // for the cooldown instead of waiting on the slow filter.
+          this.mode[symbol] = "crash-out";
+          this.crashCooldownUntil[symbol] = state.seq + CRASH_COOLDOWN;
+          orders.push({
+            side: "sell",
+            symbol,
+            qty,
+            max_slippage_bps: MAX_SLIP_BPS,
+          });
+        } else if (signal < 0 && qty > 0n) {
           // Start the exit: first tranche sells half the position.
           this.mode[symbol] = "exiting";
           this.tranchesLeft[symbol] = Number(EXIT_TRANCHES) - 1;
@@ -149,6 +190,12 @@ class RegimeBot {
             qty: qty / 2n,
             max_slippage_bps: MAX_SLIP_BPS,
           });
+        }
+      } else if (mode === "crash-out") {
+        // Out after a crash exit: no orders until the cooldown has passed,
+        // then fall back to the normal slow-regime re-entry path.
+        if (state.seq >= this.crashCooldownUntil[symbol]) {
+          this.mode[symbol] = "out";
         }
       } else if (mode === "exiting") {
         if (qty > 0n) {
